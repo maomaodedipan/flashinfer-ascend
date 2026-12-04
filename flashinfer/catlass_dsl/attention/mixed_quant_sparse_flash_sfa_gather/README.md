@@ -174,13 +174,22 @@ timeout -k 5 3600s $P -m $PKG.bench --device 0 --all --iters 30 --reps 5 \
 
 Reported per case:
 
-* `eager_end2end_us` — wall time per `run_full_miss_fused` call, host work included
-  (head padding copy, DLPack binding, launch);
-* `graph_end2end_us` — wall time per `graph.replay()`;
+* `eager_end2end_us` — **device-synchronised** wall time per `run_full_miss_fused`
+  call, host work included (head padding copy, DLPack binding, launch);
+* `graph_end2end_us` — device-synchronised wall time per `graph.replay()`;
+* `eager_enqueue_us` / `graph_enqueue_us` — host-side submission only, no device
+  wait. This is the cost graph mode actually removes: one replay instead of
+  rebuilding the launch payload per call;
 * `eager_device_us` / `graph_device_us` — one synchronised call per arm, so a
   speedup caused by the device rather than the host is visible as such;
 * `host_share_us` — `eager_end2end - eager_device`;
-* `speedup` — `eager_end2end / graph_end2end`.
+* `speedup` — `eager_end2end / graph_end2end`; `enqueue_speedup` — the same ratio
+  on enqueue time.
+
+Every timed sample synchronises the device before stopping the clock. Timing a
+launch *without* a wait measures enqueue only — an early version of this script
+did exactly that and reported 139 us for a call whose device time was 5701 us. Do
+not compare end-to-end against enqueue.
 
 Eager and graph are timed in alternating order across `--reps` so drift hits both
 arms equally. **A speedup near 1.0 is the correct result for large shapes**: they

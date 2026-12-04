@@ -41,7 +41,7 @@ from pathlib import Path
 import torch
 import torch_npu  # noqa: F401
 
-from . import cases, eager as eager_ops, graph as graph_ops
+from . import cases, workload, eager as eager_ops, graph as graph_ops
 
 DEFAULT_UUIDS = "b01-kv64k-h16-m100,b16-kv64k-h16-m100"
 
@@ -128,7 +128,7 @@ def conformance(uuid, device):
 
 def other_uuid(uuid):
     """Pick a different case so ``shape_recapture`` is not a same-shape no-op."""
-    for row in cases.load_cases():
+    for row in workload.load_cases():
         if row["uuid"] != uuid:
             return row["uuid"]
     return uuid

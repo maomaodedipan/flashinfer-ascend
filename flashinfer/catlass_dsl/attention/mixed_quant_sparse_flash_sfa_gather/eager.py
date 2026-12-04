@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 
 import torch
 
-from . import cases
+from . import cases, workload
 from .config import RECORD_BYTES, TOPK
 from .kernels import run_full_miss_fused
 from .records import MappedHost
@@ -82,9 +82,9 @@ def stage(uuid, device=0, *, host_pool=True, row=None):
     ``host_pool=False`` skips the CPU-side Hot image, which a caller that already
     has the device image would otherwise build twice.
     """
-    row = cases.find(uuid) if row is None else row
-    shapes = cases.shapes_of(row)
-    ratio = cases.ratio_of(row)
+    row = workload.find(uuid) if row is None else row
+    shapes = workload.shapes_of(row)
+    ratio = workload.ratio_of(row)
     torch_device = torch.device(f"npu:{device}")
 
     src_cpu, dst_cpu, counts_cpu, _ = cases.plan(shapes, "cpu", ratio)
@@ -102,7 +102,7 @@ def stage(uuid, device=0, *, host_pool=True, row=None):
     return Staged(
         row=row, shapes=shapes, ratio=ratio, device=torch_device, q=q, hot=hot,
         src=src, dst=dst, counts=counts, host=host,
-        scale=float(cases.shapes_of(row)["softmax_scale"]),
+        scale=float(workload.shapes_of(row)["softmax_scale"]),
         plan_cpu=(src_cpu, dst_cpu, counts_cpu),
     )
 

@@ -33,7 +33,7 @@ from pathlib import Path
 import torch
 import torch_npu  # noqa: F401
 
-from . import cases, eager as eager_ops, oracle
+from . import cases, workload, eager as eager_ops, oracle
 from .config import RECORD_BYTES
 
 
@@ -45,9 +45,9 @@ def check_case(uuid, device):
     ~320 MB Hot image; overlapping them with the oracle's copies is how this
     harness used to get killed at ``T=240`` rather than fail a comparison.
     """
-    row = cases.find(uuid)
-    shapes = cases.shapes_of(row)
-    ratio = cases.ratio_of(row)
+    row = workload.find(uuid)
+    shapes = workload.shapes_of(row)
+    ratio = workload.ratio_of(row)
     tolerance = row["tolerance"]
     scale = shapes["softmax_scale"]
 
@@ -104,7 +104,7 @@ def _run_all(args):
     clock and a crash is recorded as that case's failure.  ``--shard i/n`` splits
     the workload so a caller can run slices under separate budgets.
     """
-    uuids = [row["uuid"] for row in cases.load_cases()]
+    uuids = [row["uuid"] for row in workload.load_cases()]
     if args.shard:
         index, total = (int(part) for part in args.shard.split("/"))
         uuids = [uuid for position, uuid in enumerate(uuids) if position % total == index]

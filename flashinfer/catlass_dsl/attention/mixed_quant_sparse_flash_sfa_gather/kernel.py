@@ -994,7 +994,7 @@ def _pad_query(q):
     tile = _q_tile(heads)
     if heads == tile:
         return q, None
-    key = (str(q.device), int(q.shape[0]), tile, q.dtype)
+    key = (str(q.device), int(q.shape[0]), tile, q.dtype, int(q.shape[2]))
     padded = _PAD_CACHE.get(key)
     if padded is None:
         if len(_PAD_CACHE) >= _EXECUTOR_CACHE_LIMIT:
@@ -1102,12 +1102,6 @@ _MODE2_UB_RECORD_BYTES = 672
 # descending-pair guard in ``_mode2_gather`` keeps the pairing correct.
 _MODE2_NO_PAIR = False
 
-# Diagnostic switch: skip the fp8 -> fp32*scale -> bf16 unpack while keeping every
-# L1 store, so an A/B run isolates the dequantise cost from the layout cost.
-# Produces wrong numbers on purpose; not for delivery.
-_MODE2_ABLATE_DEQUANT = False
-
-
 @tla.jit
 def _mode2_resolve_records(
     ids, table, resolved, weights, count, visible, pages, width, pair_descriptors,
@@ -1133,6 +1127,16 @@ def _mode2_resolve_records(
         page_limit = tla.full(pages, dtype=tla.Int32).bitcast(tla.UInt32)
         invalid = tla.full(_MODE2_INVALID_ROW, dtype=tla.Int32)
         page_mask = tla.full(_MODE2_PAGE_SIZE - 1, dtype=tla.Int32)
+        # A compact resolver plan already names physical rows, so its bound is the
+        # registered pool's page extent, never ``visible``: the latter is a
+        # *logical* token window (``used_kv`` minus the causal tail), and applying
+        # it to physical rows drops live plan entries at random -- 66 of the
+        # 65664 rows of the 64k pool, i.e. ~2 columns per T=12 plan.  A dropped
+        # entry is then read by nobody (``_mode2_gather`` skips ``-1``), so the
+        # raw bank keeps the previous same-bank tile's record and the refill
+        # scatter writes those bytes into Hot, while the attention drops the same
+        # column from the softmax.
+        pool_limit = tla.shift_left(tla.full(pages, dtype=tla.Int32), 7).bitcast(tla.UInt32)
         if tla.const_expr(weights is not None):
             zero = tla.full(0.0, dtype=tla.Float32)
             masked = tla.full(float("-inf"), dtype=tla.Float32)
@@ -1153,11 +1157,14 @@ def _mode2_resolve_records(
                 requested = tla.cmp(lanes, remaining, mode="lt")
                 remaining = remaining - VL
             logical = _vector_view(logical_ids, chunk, VL).load()
-            live = tla.cmp(logical.bitcast(tla.UInt32), limit, mode="lt", mask=requested)
             if tla.const_expr(physical_indices):
+                # ``logical`` is already a pool row here: keep the unsigned test so
+                # the plan's own ``-1`` stays invalid, but bound it by the pool.
+                live = tla.cmp(logical.bitcast(tla.UInt32), pool_limit, mode="lt", mask=requested)
                 valid = live
                 row = logical
             else:
+                live = tla.cmp(logical.bitcast(tla.UInt32), limit, mode="lt", mask=requested)
                 logical_page = tla.shift_right(logical, 7)
                 physical_page = tla.gather(block_table, logical_page, mask=live)
                 valid = tla.cmp(physical_page.bitcast(tla.UInt32), page_limit, mode="lt", mask=live)
@@ -1280,14 +1287,8 @@ def _mode2_pack_records(
             else:
                 live32 = tla.create_mask(pattern=tla.mask.ALL, dtype=tla.Float32)
             for group in static_range(HEAD_DIM // _MODE2_FP8_GROUP):
-                if tla.const_expr(_MODE2_ABLATE_DEQUANT):
-                    # Diagnostic ablation: drop the fp8->fp32*scale->bf16 work but
-                    # keep every L1 store, so the wall-time delta is exactly the
-                    # cost of the dequantise itself.  Results are wrong on purpose.
-                    values = tla.full(1, dtype=tla.BFloat16)
-                else:
-                    scale = _matrix_tile(scales, row, group, 1, 1).load(params=brc32)
-                    values = _mode2_unpack_group(fp8, row, group * _MODE2_FP8_GROUP, scale, fp8_mask, live32, interleaved)
+                scale = _matrix_tile(scales, row, group, 1, 1).load(params=brc32)
+                values = _mode2_unpack_group(fp8, row, group * _MODE2_FP8_GROUP, scale, fp8_mask, live32, interleaved)
                 if tla.const_expr(not interleaved and not masked_cast):
                     values = tla.where(live16, values, zero)
                 if tla.const_expr(suffix is not None and group > 0):
@@ -1600,7 +1601,11 @@ def _mode2_resolve_query(
     pair_descriptors: tla.Constexpr[bool], physical_indices: tla.Constexpr[bool] = False,
 ):
     with tla.vector():
-        raw = tla.recast_ptr(input_banks[0], dtype=tla.Int32)
+        # 暂存 id 必须用 ``resolved`` 自己，不能借用 ``input_banks[0]``：后者正是
+        # ``_mode2_prefetch_half`` 的 raw 记录 bank，MTE2 预取会按 672 B 行距覆盖同
+        # 一块 UB，偶发把某个 lane 的 id 换成记录字节（小整数仍合法，于是静默读错
+        # Host 行）。原地解析按 chunk 先 load 后 store，lane 之间没有跨依赖。
+        raw = tla.recast_ptr(resolved, dtype=tla.Int32)
         record_lock = sync.m_dq_rec0
         width = tiles * KV_BLOCK
         layout = _vector_layout(width, 1)
@@ -2134,11 +2139,17 @@ def _mode2_fixed_tiles(
     descriptor_mask: tla.Constexpr[bool] = False,
     physical_indices: tla.Constexpr[bool] = False, refill_hot=None, refill_dst=None,
     contiguous_refill: tla.Constexpr[bool] = False, refill_count=None,
-    q_rows: tla.Constexpr[int] = 64,
+    q_rows: tla.Constexpr[int] = 64, refill_counts=None,
 ):
     refill_base = None
+    next_refill_base = None
+    next_refill_count = None
     if tla.const_expr(refill_hot is not None):
         refill_base = refill_dst.ptr + task * _MODE2_TOPK
+        next_refill_base = refill_dst.ptr + next_task * _MODE2_TOPK
+        next_refill_count = refill_count
+        if tla.const_expr(refill_counts is not None):
+            next_refill_count = _clamp_row_count(refill_counts[next_task], _MODE2_TOPK)
     split_first = split_startup
     if tla.const_expr(stream_tiles and masked_cast):
         # Light two-wave grids can unpack the first half during the second DMA.
@@ -2232,9 +2243,19 @@ def _mode2_fixed_tiles(
                     next_task * _MODE2_TOPK, None, 2, next_visible, pages, pair_descriptors,
                     physical_indices,
                 )
-                _mode2_prefetch_tile(sync, kv, resolved, input_banks, 0, right_locks, cache_mode, pair_descriptors)
+                _mode2_prefetch_tile(
+                    sync, kv, resolved, input_banks, 0, right_locks, cache_mode, pair_descriptors,
+                    refill_hot, next_refill_base, contiguous_refill, next_refill_count, tla.as_numeric(0),
+                )
             if carry_next and step + 1 == tiles:
-                _mode2_prefetch_tile(sync, kv, resolved + KV_BLOCK, input_banks, 1, right_locks, cache_mode, pair_descriptors)
+                # refill 的目的基址必须按 tile 偏移：scatter 内部只加 ``start``
+                # （sub-block 内的半 bank 偏移），tile 偏移由调用方加在基址上。
+                _mode2_prefetch_tile(
+                    sync, kv, resolved + KV_BLOCK, input_banks, 1, right_locks, cache_mode,
+                    pair_descriptors, refill_hot,
+                    next_refill_base + KV_BLOCK if next_refill_base is not None else None,
+                    contiguous_refill, next_refill_count, tla.as_numeric(KV_BLOCK),
+                )
         if step >= 1 and step <= tiles:
             if tla.const_expr(descriptor_mask):
                 score_weights = tla.recast_ptr(resolved + (step - 1) * KV_BLOCK, dtype=tla.Float32)
@@ -2414,7 +2435,7 @@ def _mode2_query_range(
                 early_guard, stream_tiles, column_sums, split_startup, masked_cast,
                 stream_tiles and not mixed_kv_cache, pair_descriptors, depth_ready, descriptor_mask,
                 physical_indices, refill_hot, refill_dst,
-                contiguous_refill, miss, q_rows=q_rows,
+                contiguous_refill, miss, q_rows=q_rows, refill_counts=refill_counts,
             )
         else:
             vec_init_from_sinks(sync, bufs, sinks, task, m, rows, dt, has_sinks=int(has_sinks))
@@ -2847,11 +2868,12 @@ def run_full_miss_fused(
     # measured on b40-kv1m: 74.8 -> 70.5 us at miss=0 and 1653 -> 1629 us at
     # full miss.  Single-wave shapes (rows <= cores) are unchanged.
     blocks = min(cores, rows)
+    waves = (rows + blocks - 1) // blocks
     if rows > cores:
-        waves = (rows + cores - 1) // cores
         balanced = (rows + waves - 1) // waves
         if balanced < blocks:
             blocks = balanced
+            waves = (rows + blocks - 1) // blocks
     if block_num is not None:
         blocks = max(1, min(int(block_num), rows))
     # B=1 cannot hide the cache round trip or descriptor setup behind another
@@ -2862,7 +2884,9 @@ def run_full_miss_fused(
     split_startup = False
     masked_cast = False
     pair_descriptors = tune_b1
-    bypass_kv_cache = tune_b1
+    stream_queries = waves >= 2
+    column_sums = stream_queries and waves <= 2
+    bypass_kv_cache = tune_b1 or (stream_queries and waves >= 3)
     # Submitting through the prepacked launcher is a *transport* choice, not an
     # algorithmic one: it replays a cached ABI payload through
     # ``aclrtLaunchKernelWithHostArgs`` instead of re-entering the generic
@@ -2876,9 +2900,13 @@ def run_full_miss_fused(
     # ``tune_b1`` because those *do* change the algorithm.
     use_fast_launch = bool(fast_launch)
     use_direct_c = use_fast_launch and bool(direct_c_launch)
+    # 描述符自带掩码：``_mode2_tile_weights`` 每 tile 要写 128 lane 再读回，改成
+    # 直接看描述符高字节（无效描述符全 0xff）可以省掉这一对向量访存。前提是
+    # 「物理行号直接当描述符」（未开成对描述符）且行号 < 0xff000000。
+    descriptor_mask = (not pair_descriptors) and int(hot.shape[0]) * _MODE2_PAGE_SIZE <= 0xff000000
     constants = (
-        int(sparse_mode) == 3, False, False, False, False, early_guard, bypass_kv_cache,
-        False, split_startup, masked_cast, False, pair_descriptors, False, True,
+        int(sparse_mode) == 3, False, False, False, stream_queries, early_guard, bypass_kv_cache,
+        column_sums, split_startup, masked_cast, False, pair_descriptors, descriptor_mask, True,
         True,  # resolver compact plans always contain Host physical rows
         bool(contiguous_refill), gated_refill, q_rows,
     )

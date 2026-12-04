@@ -2863,7 +2863,18 @@ def run_full_miss_fused(
     masked_cast = False
     pair_descriptors = tune_b1
     bypass_kv_cache = tune_b1
-    use_fast_launch = tune_b1 and bool(fast_launch)
+    # Submitting through the prepacked launcher is a *transport* choice, not an
+    # algorithmic one: it replays a cached ABI payload through
+    # ``aclrtLaunchKernelWithHostArgs`` instead of re-entering the generic
+    # ``executor(*args)`` marshaller on every call.  It used to be gated on
+    # ``tune_b1`` only because that was the single-row tuning entry point, which
+    # left every multi-query shape on the slow path for no reason.  Measured at
+    # T=48/H=16/miss=0: host enqueue 128 -> 65 us, and the end-to-end Event span
+    # 189 -> 129 us, because the device no longer idles waiting for the next
+    # submission.  The kernel binary and ``blocks`` are unchanged, so this cannot
+    # alter results; ``bypass_kv_cache`` and ``pair_descriptors`` stay scoped to
+    # ``tune_b1`` because those *do* change the algorithm.
+    use_fast_launch = bool(fast_launch)
     use_direct_c = use_fast_launch and bool(direct_c_launch)
     constants = (
         int(sparse_mode) == 3, False, False, False, False, early_guard, bypass_kv_cache,

@@ -2944,10 +2944,11 @@ def run_full_miss_fused(
     early_guard = False
     split_startup = False
     masked_cast = False
-    # B=1 decode 的成对描述符只适用于「单池直读」路径：``_mode2_read_mixed`` 按设计
-    # 关闭成对解析（一对 lane 可能跨 miss/hit 分界、分属两个池），若描述符仍是成对编码
-    # （奇数 lane = ``delta | -2^31``），``_mode2_gather`` 会把它当成一个巨大的字节偏移
-    # 去读 Host → aicore 越界。融合路径永远带 refill，因此这里必须关掉成对编码。
+    # 传入 miss_counts 时必须禁用成对描述符：一对描述符对应**相邻两列**，而混合读按
+    # ``split = miss - abs_left`` 逐列切分池，一对完全可能「第 0 项读 Host、第 1 项读 Hot」。
+    # 成对 MTE2 拷贝只有一个基地址 + 一个步长，表达不了两个池；若描述符仍是成对编码
+    # （奇数 lane = ``delta | -2^31``），``_mode2_gather`` 会把该负 tag 掩码成巨大字节偏移
+    # 去读 Host，直接 aicore 越界。融合路径永远带 refill，故此处恒为 False。
     pair_descriptors = False
     # enable_streaming=False 是给定位用的逃生门：关掉后与 01cf4856 的编译产物等价。
     stream_queries = bool(enable_streaming) and waves >= 2
@@ -2986,8 +2987,12 @@ def run_full_miss_fused(
     executor_key = ("full_miss", str(device), rows, int(host_rows), tuple(hot.shape),
                     bool(decode_batch), q_rows, constants)
     executor = _EXECUTOR_CACHE.get(executor_key)
+    # ``rows`` 与 ``blocks`` 必须进键：缓存里存的是 launcher + args + 按 rows 分配的 ``out``，
+    # 而 caching allocator 会把同一地址还给不同尺寸的下一次分配（6 行释放后 12 行很可能拿到
+    # 相同的 q/hot 指针），其余分量全同就会命中上一次的 6 行启动参数与输出缓冲。
     run_key = (
-        str(device), int(host_device_address), int(host_rows), float(scale), bool(decode_batch), constants,
+        str(device), int(host_device_address), int(host_rows), int(rows), int(blocks),
+        float(scale), bool(decode_batch), constants,
         use_fast_launch, use_direct_c,
         q.data_ptr(), hot.data_ptr(), miss_host_physical_rows.data_ptr(), miss_device_physical_rows.data_ptr(),
         0 if miss_counts is None else miss_counts.data_ptr(),

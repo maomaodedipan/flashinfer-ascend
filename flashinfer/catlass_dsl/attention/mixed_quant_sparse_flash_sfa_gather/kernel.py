@@ -2811,7 +2811,7 @@ def run_full_miss_fused(
     q, host_device_address, host_rows, hot, miss_host_physical_rows, miss_device_physical_rows, *,
     softmax_scale=None, miss_counts=None,
     sparse_mode=3, compile_only=False, contiguous_refill=False, decode_batch=False,
-    fast_launch=True, direct_c_launch=True, block_num=None,
+    fast_launch=True, direct_c_launch=True, block_num=None, enable_streaming=True,
 ):
     """Consume a resolver compact miss plan, attend from Host, and refill Hot.
 
@@ -2883,9 +2883,19 @@ def run_full_miss_fused(
     early_guard = False
     split_startup = False
     masked_cast = False
-    pair_descriptors = tune_b1
-    stream_queries = waves >= 2
-    column_sums = stream_queries and waves <= 2
+    # B=1 decode 的成对描述符只适用于「单池直读」路径：``_mode2_read_mixed`` 按设计
+    # 关闭成对解析（一对 lane 可能跨 miss/hit 分界、分属两个池），若描述符仍是成对编码
+    # （奇数 lane = ``delta | -2^31``），``_mode2_gather`` 会把它当成一个巨大的字节偏移
+    # 去读 Host → aicore 越界。融合路径永远带 refill，因此这里必须关掉成对编码。
+    pair_descriptors = False
+    # enable_streaming=False 是给定位用的逃生门：关掉后与 01cf4856 的编译产物等价。
+    stream_queries = bool(enable_streaming) and waves >= 2
+    # column_sums 把 PV 留在 L0C、行和暂存 ub_o、归一化推迟到行末：归一化的累加顺序
+    # 与非流式路径不同，会让个别元素落在不同的 bf16 舍入点上（实测 decode B=32/48，
+    # waves==2，1–5 个元素差 1–2 ULP；waves>=3 时它本来就是 off，新旧逐位相同）。
+    # 它对本轮收益零贡献（-21.8%/-23.0% 那两例 waves=4/10 都没用它），因此关掉，
+    # 换取「开启 stream_queries 后输出与关闭时逐位一致」。
+    column_sums = False
     bypass_kv_cache = tune_b1 or (stream_queries and waves >= 3)
     # Submitting through the prepacked launcher is a *transport* choice, not an
     # algorithmic one: it replays a cached ABI payload through

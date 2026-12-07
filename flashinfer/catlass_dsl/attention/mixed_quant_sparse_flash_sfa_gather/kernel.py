@@ -1082,7 +1082,9 @@ _MODE2_PAGE_SIZE = 128
 # The generic paged path supports a 1M-token logical context.  A resolver-
 # derived Host plan may additionally address the reserved Host page zero, so
 # the fused post-resolver wrapper accepts one extra physical page.
-_MODE2_MAX_PAGES_PER_SEQ = 8192
+#: 每序列页上限（128 token/页）。8192 页 ≈ 1M token，翻倍后 16384 页 ≈ 2M token。
+_MODE2_MAX_PAGES_PER_SEQ = 16384
+#: 融合路径可注册的 Host 池页上限；+1 让「正好 16384 页」也能通过校验。
 _MODE2_MAX_HOST_PAGES = _MODE2_MAX_PAGES_PER_SEQ + 1
 _MODE2_LOCAL_TABLE_PAGES = 1024
 _MODE2_GATHER_ROWS = 16

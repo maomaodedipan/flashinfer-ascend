@@ -1482,6 +1482,7 @@ def _mode2_fixed_softmax(
         columns = _matrix_tensor(columns, rows, VL, VL, 1, tag)
     with tla.vec.func(mode="simd"):
         f32 = tla.create_mask(pattern=tla.mask.ALL, dtype=tla.Float32)
+        bf = tla.create_mask(pattern=tla.mask.ALL, dtype=tla.BFloat16)
         one, _ = tla.update_mask(1, dtype=tla.Int32)
         active_rows, _ = tla.update_mask(rows, dtype=tla.Float32)
         anchor = tla.full(_MODE2_SOFTMAX_ANCHOR, dtype=tla.Float32)
@@ -1514,7 +1515,13 @@ def _mode2_fixed_softmax(
             p1 = tla.exp(tla.sub(s1, anchor, mask=f32), mask=mask1)
             a = p0.to(tla.BFloat16, narrow, mask=f32)
             b = p1.to(tla.BFloat16, narrow, mask=f32)
-            total = p0 + p1
+            # 分母必须用**存进 P 的那批 bf16 值**求和：原实现用未舍入的 fp32 exp 求和，
+            # 于是 Σ round_bf16(eᵢ)/Σeᵢ ≠ 1（常数数据实测逐 (row,head) 偏到 0.49%），
+            # 输出被整体缩放。改成同批值后 Σp ≡ 1（至多一次最终除法舍入）。
+            total = tla.add(
+                a.to(tla.Float32, _mode2_bf16_cast(tla.params.RegSlot.ZERO), mask=bf),
+                b.to(tla.Float32, _mode2_bf16_cast(tla.params.RegSlot.ZERO), mask=bf),
+            )
             if tla.const_expr(columns is not None and not first):
                 total = total + _matrix_tile(columns, row, 0, 1, VL).load()
             if tla.const_expr(write_sum):
@@ -1637,6 +1644,7 @@ def _mode2_copy_records(dst, src, rows, gm_pitch, cache_policy):
 
 
 @tla.jit
+@tla.jit
 def _mode2_copy_singles(dst, src, a, b, offset_a, offset_b, cache_policy):
     if a != tla.Int32(_MODE2_INVALID_ROW):
         _mode2_copy_records(dst, src + offset_a, 1, _MODE2_RECORD_BYTES, cache_policy)
@@ -1653,32 +1661,44 @@ def _mode2_gather(dst, src, resolved, rows, pair_descriptors, cache_policy):
     full_word = tla.Int64(0xffffffff)
     for row in tla.range(0, rows, 2):
         a = ids[row]
-        b = ids[row + 1]
         output = dst + row * _MODE2_UB_RECORD_BYTES
-        if tla.const_expr(pair_descriptors):
-            offset_a = a.to(tla.Int64) * tla.Int64(16)
-            if b < tla.Int32(_MODE2_PAIR_MAX_DELTA - _MODE2_PAIR_TAG):
-                stride = (b - tla.Int32(-_MODE2_PAIR_TAG)) * 16
-                _mode2_copy_records(output, src + offset_a, 2, stride, cache_policy)
+        # 段长可能是奇数（``split = miss - abs_left``）。此时最后一条不能走「两条一组」：
+        # 那会读到 ``ids[row + 1]``——它已属于下一段（Host 前缀溢进 Hot 后缀，或 Hot
+        # 后缀越过本 bank 末尾溢进相邻 bank 的 lane 0），并且一次两条的 MTE2 会写到
+        # ``dst + (row + 1) * 672``，同样越界。改为单条搬运。
+        if row + 1 < rows:
+            b = ids[row + 1]
+            if tla.const_expr(pair_descriptors):
+                offset_a = a.to(tla.Int64) * tla.Int64(16)
+                if b < tla.Int32(_MODE2_PAIR_MAX_DELTA - _MODE2_PAIR_TAG):
+                    stride = (b - tla.Int32(-_MODE2_PAIR_TAG)) * 16
+                    _mode2_copy_records(output, src + offset_a, 2, stride, cache_policy)
+                else:
+                    offset_b = b.to(tla.Int64) * tla.Int64(16)
+                    _mode2_copy_singles(output, src, a, b, offset_a, offset_b, cache_policy)
             else:
-                offset_b = b.to(tla.Int64) * tla.Int64(16)
-                _mode2_copy_singles(output, src, a, b, offset_a, offset_b, cache_policy)
+                offset_a = (a.to(tla.Int64) & full_word) * tla.Int64(_MODE2_RECORD_BYTES)
+                offset_b = (b.to(tla.Int64) & full_word) * tla.Int64(_MODE2_RECORD_BYTES)
+                low = offset_a if offset_a < offset_b else offset_b
+                high = offset_b if offset_a < offset_b else offset_a
+                delta = high - low
+                # A paired MTE2 read always fills the lower destination lane from
+                # ``src + low``.  That only reproduces the plan when column ``row``
+                # is the lower address; a descending pair would swap the two
+                # records.  Host plans over a 1M pool do hand out descending
+                # neighbours about half the time, so require ascending order here
+                # and fall back to two single reads otherwise.
+                if not _MODE2_NO_PAIR and a != invalid and b != invalid and offset_a < offset_b and delta < max_delta:
+                    _mode2_copy_records(output, src + offset_a, 2, delta, cache_policy)
+                else:
+                    _mode2_copy_singles(output, src, a, b, offset_a, offset_b, cache_policy)
         else:
-            offset_a = (a.to(tla.Int64) & full_word) * tla.Int64(_MODE2_RECORD_BYTES)
-            offset_b = (b.to(tla.Int64) & full_word) * tla.Int64(_MODE2_RECORD_BYTES)
-            low = offset_a if offset_a < offset_b else offset_b
-            high = offset_b if offset_a < offset_b else offset_a
-            delta = high - low
-            # A paired MTE2 read always fills the lower destination lane from
-            # ``src + low``.  That only reproduces the plan when column ``row``
-            # is the lower address; a descending pair would swap the two
-            # records.  Host plans over a 1M pool do hand out descending
-            # neighbours about half the time, so require ascending order here
-            # and fall back to two single reads otherwise.
-            if not _MODE2_NO_PAIR and a != invalid and b != invalid and offset_a < offset_b and delta < max_delta:
-                _mode2_copy_records(output, src + offset_a, 2, delta, cache_policy)
+            if tla.const_expr(pair_descriptors):
+                offset_a = a.to(tla.Int64) * tla.Int64(16)
             else:
-                _mode2_copy_singles(output, src, a, b, offset_a, offset_b, cache_policy)
+                offset_a = (a.to(tla.Int64) & full_word) * tla.Int64(_MODE2_RECORD_BYTES)
+            if a != invalid:
+                _mode2_copy_records(output, src + offset_a, 1, _MODE2_RECORD_BYTES, cache_policy)
 
 
 @tla.jit

@@ -1346,15 +1346,39 @@ def _mode2_guard_empty_rows(sums, maxima, q_rows: tla.Constexpr[int] = 64):
 
 
 @tla.jit
+def _mode2_stage_read(kv, resolved, row, raw, cache_mode, refill_hot, refill_base,
+                      contiguous_refill: tla.Constexpr[bool], refill_count):
+    """装载 ``_MODE2_GATHER_ROWS`` 条记录：有 refill 时按 ``split`` 混合读，否则单池直读。"""
+    rows = tla.Int32(_MODE2_GATHER_ROWS)
+    if tla.const_expr(refill_hot is not None):
+        split = _clamp_row_count(refill_count - row, _MODE2_GATHER_ROWS)
+        _mode2_read_mixed(raw, kv.ptr, refill_hot.ptr, resolved + row, refill_base + row,
+                          rows, split, cache_mode)
+    else:
+        _mode2_read_records(raw, kv.ptr, resolved + row, rows, cache_mode, False)
+
+
+@tla.jit
 def _mode2_stage_tile(
     sync, bufs, kv, indices, ids, table, resolved, weights,
     first, count, visible, pages, slot, cache_mode,
+    physical_indices: tla.Constexpr[bool] = False,
+    refill_hot=None, refill_base=None,
+    contiguous_refill: tla.Constexpr[bool] = False, refill_count=None,
 ):
+    """在线 softmax 重算分支的单 tile 装载。
+
+    融合入口里 ``kv`` 绑的是注册的 Host 池，命中行必须从 Hot 读；因此这一路也要像
+    ``_mode2_fixed_tiles`` 一样按 ``split`` 做混合读，否则命中行会从 Host 的错误位置取值。
+    ``physical_indices`` 也必须透传：重算分支的 id 已经过解析器的物理行号，不能再按
+    逻辑 id + 页表解释。
+    """
     with tla.vector():
         index_layout = _vector_layout(KV_BLOCK, 1)
         tla.copy(tla.make_tensor(ids, index_layout), tla.make_tensor(indices.ptr + first, index_layout))
         _signal_pipe(sync.phy_m2v)
-        _mode2_resolve_records(ids, table, resolved, weights, count, visible, pages, KV_BLOCK, False)
+        _mode2_resolve_records(ids, table, resolved, weights, count, visible, pages, KV_BLOCK, False,
+                               physical_indices)
         _signal_pipe(sync.phy_vs)
         start = tla.arch.sub_block_idx() * (KV_BLOCK // 2)
         raw_first = tla.recast_ptr(bufs.ub_kv0, dtype=tla.UInt8)
@@ -1367,7 +1391,8 @@ def _mode2_stage_tile(
         first_packed = sync.m_dq_out0
         second_packed = sync.m_o16
         first_record.lock(pipe=tla.arch.MTE2)
-        _mode2_read_records(raw_first, kv.ptr, resolved + start, tla.Int32(_MODE2_GATHER_ROWS), cache_mode, False)
+        _mode2_stage_read(kv, resolved, start, raw_first, cache_mode, refill_hot, refill_base,
+                          contiguous_refill, refill_count)
         first_record.unlock(pipe=tla.arch.MTE2)
         chunks = KV_BLOCK // (2 * _MODE2_GATHER_ROWS)
         for chunk in static_range(chunks):
@@ -1381,7 +1406,8 @@ def _mode2_stage_tile(
                 next_lock = second_record if first else first_record
                 next_raw = raw_second if first else raw_first
                 next_lock.lock(pipe=tla.arch.MTE2)
-                _mode2_read_records(next_raw, kv.ptr, resolved + row + _MODE2_GATHER_ROWS, tla.Int32(_MODE2_GATHER_ROWS), cache_mode, False)
+                _mode2_stage_read(kv, resolved, row + _MODE2_GATHER_ROWS, next_raw, cache_mode,
+                                  refill_hot, refill_base, contiguous_refill, refill_count)
                 next_lock.unlock(pipe=tla.arch.MTE2)
             record_lock.lock(pipe=tla.arch.VECTOR)
             packed_lock.lock(pipe=tla.arch.VECTOR)
@@ -2461,10 +2487,16 @@ def _mode2_query_range(
             )
         else:
             vec_init_from_sinks(sync, bufs, sinks, task, m, rows, dt, has_sinks=int(has_sinks))
+            # 重算分支同样需要 refill 上下文：物理行号 + Hot 池 + 本行 miss 数。
+            stage_base = None
+            if tla.const_expr(refill_hot is not None):
+                stage_base = refill_dst.ptr + task * _MODE2_TOPK
             _mode2_stage_tile(
                 sync, bufs, kv, indices, ids, table, resolved, weights,
                 task * _MODE2_TOPK, _clamp_row_count(count, KV_BLOCK) if has_topk_length else None,
                 visible, pages, 0, cache_mode,
+                physical_indices, refill_hot, stage_base, contiguous_refill,
+                _clamp_row_count(miss, _MODE2_TOPK),
             )
             for tile in tla.range(tiles):
                 slot = tile % 2
@@ -2477,6 +2509,11 @@ def _mode2_query_range(
                         sync, bufs, kv, indices, ids, table, resolved, weights + next_slot * KV_BLOCK,
                         task * _MODE2_TOPK + pos, _clamp_row_count(count - pos, KV_BLOCK) if has_topk_length else None,
                         visible, pages, next_slot, cache_mode,
+                        physical_indices, refill_hot,
+                        refill_dst.ptr + task * _MODE2_TOPK + pos if tla.const_expr(refill_hot is not None) else None,
+                        # 传入「行内剩余 miss」，使 split 的基准与本 tile 的行内绝对偏移一致：
+                        # 固定路径用的是 abs_left = refill_first + start，这里等价于 miss − pos − row。
+                        contiguous_refill, _clamp_row_count(miss - pos, _MODE2_TOPK),
                     )
                 _mode2_softmax(
                     sync, bufs, weights + slot * KV_BLOCK, softmax_scale, last, guard, False, q_rows=q_rows,
@@ -2581,7 +2618,9 @@ def sparse_flash_mla_quant_mode2_kernel(
             q, kv, indices, block_table, cu_q, used_kv, topk, sinks, out, lse, softmax_scale,
             query_rows, batch, q_span, pages, table_width, causal, has_sinks, has_topk_length,
             want_lse, False, stream_queries, False, bypass_kv_cache, False, False, False, False, False,
-            None, False, physical_indices, q_rows=q_rows,
+            None, False, physical_indices,
+            refill_hot if do_refill else None, refill_dst if do_refill else None,
+            contiguous_refill, topk if gated_refill else None, q_rows=q_rows,
         )
 
 def _run_quant_mode2(q, kv, indices, table, cu_q, q_lengths, kv_lengths, topk, sinks, scale, mask, want_lse):

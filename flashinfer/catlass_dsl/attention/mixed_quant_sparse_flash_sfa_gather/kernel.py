@@ -2987,8 +2987,11 @@ def run_full_miss_fused(
     )
     batch = rows if decode_batch else 1
     q_span = 1 if decode_batch else rows
-    executor_key = ("full_miss", str(device), rows, int(host_rows), tuple(hot.shape),
-                    bool(decode_batch), q_rows, constants)
+    # 编译键只按「设备 + 编译期常量」区分。``rows`` / ``host_rows`` / ``hot.shape`` 都是
+    # 运行时标量（以 ``tla.Int32(...)`` 传入），张量经 ``mark_layout_dynamic()`` 标记为
+    # 动态形状，同一份二进制可服务任意行数/池长——把它们放进键里会让每个 batch 形状都
+    # 重编一次（实测 3.3–5.1 s/形状，冷 BC 缓存 19.6 s），图模式按 batch 枚举形状时尤其致命。
+    executor_key = ("full_miss", str(device), q_rows, constants)
     executor = _EXECUTOR_CACHE.get(executor_key)
     # ``rows`` 与 ``blocks`` 必须进键：缓存里存的是 launcher + args + 按 rows 分配的 ``out``，
     # 而 caching allocator 会把同一地址还给不同尺寸的下一次分配（6 行释放后 12 行很可能拿到
@@ -3041,10 +3044,11 @@ def run_full_miss_fused(
     if executor is None:
         executor = tla.compile(sparse_flash_mla_quant_mode2_kernel, *args, *constants, options=NPU_ARCH)
         if len(_EXECUTOR_CACHE) >= _EXECUTOR_CACHE_LIMIT:
-            _EXECUTOR_CACHE.clear()
+            # 整体 clear() 会让「回头用旧形状」重新编译（实测 3.33 s）；改为淘汰最早一条。
+            _EXECUTOR_CACHE.pop(next(iter(_EXECUTOR_CACHE)), None)
         _EXECUTOR_CACHE[executor_key] = executor
     if len(_FULL_MISS_RUN_CACHE) >= _EXECUTOR_CACHE_LIMIT:
-        _FULL_MISS_RUN_CACHE.clear()
+        _FULL_MISS_RUN_CACHE.pop(next(iter(_FULL_MISS_RUN_CACHE)), None)
     launcher = None
     _FULL_MISS_RUN_CACHE[run_key] = (launcher, executor, args, out, torch_inputs)
     if compile_only:
